@@ -15,6 +15,8 @@ In GitHub, open **Settings → Secrets and variables → Actions → Secrets** a
 
 The existing optional Android signing secrets remain `ANDROID_KEYSTORE_BASE64`,
 `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`.
+The manual *Release bundle (Google Play)* workflow uses the same four secrets to
+build a signed `.aab`; see [RELEASE.md](RELEASE.md).
 Configure all four together or builds retain the existing debug-signing fallback.
 Do not use a debug-signed APK as a production store release.
 

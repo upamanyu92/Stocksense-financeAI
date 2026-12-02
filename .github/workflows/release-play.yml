@@ -1,0 +1,160 @@
+name: Release bundle (Google Play)
+
+# Builds a signed Android App Bundle (.aab) for Play.
+#   - Run it from the Actions tab (or the REST dispatch API) on main. It needs the four secrets
+#     listed in docs/RELEASE.md and fails early without them.
+#   - On a pull request that edits this file it does an unsigned dry run, so the build path is
+#     checked without ever exposing secrets.
+# versionCode = run number + 100, so every run produces a code Play has not seen.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release-play.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-play-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  bundle:
+    name: Build release bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SIGNED: ${{ github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Same non-secret gateway metadata the APK build bakes in (scripts/configure_ci_build.py).
+      - name: Package runtime config and configure the build
+        env:
+          NEMOTRON_GATEWAY_URL: ${{ vars.NEMOTRON_GATEWAY_URL }}
+          NVIDIA_MODEL: ${{ vars.NVIDIA_MODEL }}
+          HF_MODEL: ${{ vars.HF_MODEL }}
+        run: |
+          python scripts/build_runtime_bundle.py
+          python scripts/configure_ci_build.py
+
+      - name: Compute version code
+        run: echo "VERSION_CODE=$((GITHUB_RUN_NUMBER + 100))" >> "$GITHUB_ENV"
+
+      - name: Require signing secrets
+        if: env.SIGNED == 'true'
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=0
+          for name in KS_B64 KS_PASS KEY_ALIAS KEY_PASS; do
+            if [ -z "${!name}" ]; then echo "::error::Repository secret for $name is not set (see docs/RELEASE.md)"; missing=1; fi
+          done
+          exit $missing
+
+      - name: Prepare and check upload keystore
+        if: env.SIGNED == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          python scripts/prepare_signing.py
+          keytool -list -keystore keystore.jks -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" > /dev/null
+          echo "ANDROID_KEYSTORE_FILE=$PWD/keystore.jks" >> "$GITHUB_ENV"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install SDK components
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "platforms;android-36" "platform-tools" "build-tools;35.0.0"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build release bundle
+        run: ./gradlew --no-daemon :app:bundleRelease -Pstocksense.versionCode="$VERSION_CODE"
+
+      - name: Check the bundle carries the runtime model asset
+        run: |
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+          bundles = list(Path('app/build/outputs/bundle/release').glob('*.aab'))
+          if len(bundles) != 1:
+              raise SystemExit(f'Expected one bundle, found {len(bundles)}')
+          expected = Path('app/src/main/assets/stock_prediction.tflite').read_bytes()
+          with zipfile.ZipFile(bundles[0]) as archive:
+              if archive.read('base/assets/stock_prediction.tflite') != expected:
+                  raise SystemExit('Bundle prediction model does not match the tracked runtime asset.')
+          print('Validated prediction runtime asset in', bundles[0].name)
+          PY
+
+      # Read the code from the bundle itself: the ABI-split versionCodeOverride in app/build.gradle
+      # makes the intermediate manifests ambiguous. bundletool is pinned by checksum.
+      - name: Check the bundle carries the expected version code
+        env:
+          BUNDLETOOL_VERSION: "1.18.1"
+          BUNDLETOOL_SHA256: "675786493983787ffa11550bdb7c0715679a44e1643f3ff980a529e9c822595c"
+        run: |
+          jar="$RUNNER_TEMP/bundletool.jar"
+          curl -sSfL -o "$jar" "https://github.com/google/bundletool/releases/download/$BUNDLETOOL_VERSION/bundletool-all-$BUNDLETOOL_VERSION.jar"
+          echo "$BUNDLETOOL_SHA256  $jar" | sha256sum -c -
+          aab="$(ls app/build/outputs/bundle/release/*.aab)"
+          built="$(java -jar "$jar" dump manifest --bundle="$aab" --xpath=/manifest/@android:versionCode)"
+          echo "Bundle versionCode: $built (expected $VERSION_CODE)"
+          [ "$built" = "$VERSION_CODE" ] || { echo "::error::The bundle's versionCode is $built, not $VERSION_CODE."; exit 1; }
+
+      - name: Verify signature matches the upload key
+        if: env.SIGNED == 'true'
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          aab="$(ls app/build/outputs/bundle/release/*.aab)"
+          jarsigner -verify "$aab" | tee "$RUNNER_TEMP/jarsigner.txt"
+          grep -q '^jar verified' "$RUNNER_TEMP/jarsigner.txt" || { echo "::error::The bundle is not signed."; exit 1; }
+          expected="$(keytool -list -v -keystore "$ANDROID_KEYSTORE_FILE" -storepass:env ANDROID_KEYSTORE_PASSWORD -alias "$ANDROID_KEY_ALIAS" | awk '/SHA256:/{print $2; exit}')"
+          actual="$(keytool -printcert -jarfile "$aab" | awk '/SHA256:/{print $2; exit}')"
+          [ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "::error::Bundle certificate does not match the upload keystore."; exit 1; }
+          {
+            echo "### Release bundle"
+            echo "- versionCode: **$VERSION_CODE**"
+            echo "- Upload certificate SHA-256: \`$actual\`"
+            echo "- Bundle SHA-256: \`$(sha256sum "$aab" | cut -d' ' -f1)\`"
+            echo "- Size: $(du -h "$aab" | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Note unsigned dry run
+        if: env.SIGNED != 'true'
+        run: |
+          echo "Dry run, bundle built with the debug-signing fallback and versionCode $VERSION_CODE. It is not uploaded and must not be sent to Play." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload bundle
+        if: env.SIGNED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stocksense-release-aab-${{ env.VERSION_CODE }}
+          path: app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Remove temporary signing material
+        if: always()
+        run: rm -f keystore.jks keystore.properties
