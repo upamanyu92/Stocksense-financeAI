@@ -106,15 +106,20 @@ jobs:
           print('Validated prediction runtime asset in', bundles[0].name)
           PY
 
+      # Read the code from the bundle itself: the ABI-split versionCodeOverride in app/build.gradle
+      # makes the intermediate manifests ambiguous. bundletool is pinned by checksum.
       - name: Check the bundle carries the expected version code
+        env:
+          BUNDLETOOL_VERSION: "1.18.1"
+          BUNDLETOOL_SHA256: "675786493983787ffa11550bdb7c0715679a44e1643f3ff980a529e9c822595c"
         run: |
-          built=""
-          while IFS= read -r manifest; do
-            code="$(grep -oE 'android:versionCode="[0-9]+"' "$manifest" | grep -oE '[0-9]+' | head -1 || true)"
-            if [ -n "$code" ]; then built="$code"; break; fi
-          done < <(find app/build/intermediates -path '*merged_manifest*' -path '*elease*' -name AndroidManifest.xml)
-          echo "Built versionCode: ${built:-not found} (expected $VERSION_CODE)"
-          [ "$built" = "$VERSION_CODE" ] || { echo "::error::The bundle's versionCode is not $VERSION_CODE; -PversionCode was not applied."; exit 1; }
+          jar="$RUNNER_TEMP/bundletool.jar"
+          curl -sSfL -o "$jar" "https://github.com/google/bundletool/releases/download/$BUNDLETOOL_VERSION/bundletool-all-$BUNDLETOOL_VERSION.jar"
+          echo "$BUNDLETOOL_SHA256  $jar" | sha256sum -c -
+          aab="$(ls app/build/outputs/bundle/release/*.aab)"
+          built="$(java -jar "$jar" dump manifest --bundle="$aab" --xpath=/manifest/@android:versionCode)"
+          echo "Bundle versionCode: $built (expected $VERSION_CODE)"
+          [ "$built" = "$VERSION_CODE" ] || { echo "::error::The bundle's versionCode is $built, not $VERSION_CODE."; exit 1; }
 
       - name: Verify signature matches the upload key
         if: env.SIGNED == 'true'
