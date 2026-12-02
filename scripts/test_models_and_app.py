@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Run from the repository root: python scripts/test_models_and_app.py
 """
 Test script to trigger LLM model download and verify app functionality.
 """

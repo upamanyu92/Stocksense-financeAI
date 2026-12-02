@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Run from the repository root: python scripts/create_tflite_model.py
 """
 Creates a simple but functional TFLite model for stock prediction.
 This model takes 30 historical closing prices and predicts direction (DOWN/NEUTRAL/UP).
