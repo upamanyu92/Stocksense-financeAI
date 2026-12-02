@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Run from the repository root: python scripts/final_verification.py
+# Run from the repository root: python scripts/manual/final_verification.py
 """
 Final verification script to test StockSense app functionality.
 """
